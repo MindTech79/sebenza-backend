@@ -1,0 +1,16 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /providers/{providerId} {
+      allow read: if true;
+      allow write: if false; // Writes handled securely via FastAPI backend
+    }
+    match /ads/{adId} {
+      allow read: if resource.data.status == 'active';
+      allow write: if false;
+    }
+    match /quotes/{quoteId} {
+      allow read, write: if false;
+    }
+  }
+}
