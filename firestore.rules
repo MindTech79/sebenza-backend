@@ -1,15 +1,214 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /providers/{providerId} {
-      allow read: if true;
-      allow write: if false; // Writes handled securely via FastAPI backend
+
+    function isSignedIn() {
+      return request.auth != null;
     }
-    match /ads/{adId} {
-      allow read: if resource.data.status == 'active';
+
+    // ============================================================
+    // CORE IDENTITY
+    // ============================================================
+    match /users/{userId} {
+      allow read, write: if isSignedIn() && request.auth.uid == userId;
+    }
+
+    // ============================================================
+    // 1. PELO — COMMUNITY SAFETY + WASTE MANAGEMENT
+    // ============================================================
+    match /collectors/{collectorId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn();
+    }
+    match /entries/{entryId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn();
+      allow delete: if false;
+    }
+    match /quantum_audits/{auditId} {
+      allow read: if isSignedIn();
       allow write: if false;
     }
+    match /payment_audits/{auditId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+    match /carbon_credits/{creditId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+    match /quantum_state/{docId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+
+    // ============================================================
+    // 2. SALARYPLAN — FINANCIAL INTELLIGENCE
+    // ============================================================
+    match /salary_users/{userId} {
+      allow read, write: if isSignedIn() && request.auth.uid == userId;
+    }
+    match /salary_plans/{planId} {
+      allow read, write: if isSignedIn() && request.auth.uid == resource.data.userId;
+      allow create: if isSignedIn();
+    }
+    match /salary_audits/{auditId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+    match /debts/{userId} {
+      allow read, write: if isSignedIn() && request.auth.uid == userId;
+    }
+    match /borrows/{userId} {
+      allow read, write: if isSignedIn() && request.auth.uid == userId;
+    }
+    match /lends/{userId} {
+      allow read, write: if isSignedIn() && request.auth.uid == userId;
+    }
+
+    // ============================================================
+    // 3. LUVUNO QUANTUM OS
+    // ============================================================
+    match /luvuno_sessions/{sessionId} {
+      allow read, update: if isSignedIn() && request.auth.uid == resource.data.userId;
+      allow create: if isSignedIn();
+    }
+    match /luvuno_audits/{auditId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+
+    // ============================================================
+    // 4. KHENSANI AI — EDUCATION STACK
+    // ============================================================
+    match /classes/{classId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && request.auth.uid == resource.data.teacherUid;
+      allow create: if isSignedIn();
+      match /students/{studentId} {
+        allow read: if isSignedIn();
+        allow write: if isSignedIn();
+      }
+    }
+    match /teacher_videos/{videoId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && request.auth.uid == resource.data.teacherUid;
+      allow create: if isSignedIn();
+    }
+    match /teacher_work/{workId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && request.auth.uid == resource.data.teacherUid;
+      allow create: if isSignedIn();
+    }
+    match /teacher_documents/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && request.auth.uid == resource.data.teacherUid;
+      allow create: if isSignedIn();
+    }
+    match /teacher_student_links/{linkId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn();
+    }
+    match /student_videos/{videoId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn();
+      allow update: if isSignedIn()
+        && (request.auth.uid == resource.data.studentUid
+            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'teacher');
+    }
+
+    // ============================================================
+    // 5. PELO v2.3.2 — WASTE ENGINE, INDUSTRIAL, DRIVER & VERIFY
+    // ============================================================
+    match /certificates/{certHash} {
+      allow read: if false;
+      allow write: if false;
+    }
+    match /containers/{containerId} {
+      allow read: if false;
+      allow write: if false;
+    }
+    match /generators/{generatorId} {
+      allow read: if false;
+      allow write: if false;
+    }
+    match /idempotency_keys/{keyId} {
+      allow read, write: if false;
+    }
+    match /audit_logs/{logId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+    match /pelo_master_ledger/{docId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && request.resource.data.popiaConsent == true;
+      allow delete: if false;
+    }
+    match /drivers/{driverId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn();
+      allow delete: if false;
+    }
+    match /suppliers/{supplierId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn();
+      allow delete: if false;
+    }
+    match /driver_proofs/{proofId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.driverId is string
+        && request.resource.data.downloadURL is string;
+      allow update, delete: if false;
+    }
+
+    // ============================================================
+    // 6. TENSORA / MOLECULEMIND — DRUG DISCOVERY
+    // ============================================================
+    match /moleculemind/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn();
+    }
+    match /quantum_predictions/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn();
+    }
+
+    // ============================================================
+    // 7. BLACKSKY QPAY + QMAPS
+    // ============================================================
+    match /transactions/{txnId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn();
+      allow update, delete: if false;
+    }
+    match /qmaps_locations/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn();
+    }
+
+    // ============================================================
+    // 8. SEBENZA — CLIENT ACCESS DENIED
+    // All reads and writes go through the FastAPI backend
+    // (Firebase Admin SDK bypasses these rules by design).
+    // Denying client access closes the direct-SDK bypass that
+    // would otherwise expose pending providers, private contact
+    // details, and exact coordinates.
+    // ============================================================
+    match /providers/{providerId} {
+      allow read, write: if false;
+    }
+    match /ads/{adId} {
+      allow read, write: if false;
+    }
     match /quotes/{quoteId} {
+      allow read, write: if false;
+    }
+
+    // ============================================================
+    // 9. FALLBACK DENY FOR UNMATCHED COLLECTIONS
+    // ============================================================
+    match /{document=**} {
       allow read, write: if false;
     }
   }
