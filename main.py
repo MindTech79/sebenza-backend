@@ -7,8 +7,9 @@ from typing import List, Optional
 
 import firebase_admin
 from firebase_admin import credentials, firestore
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Query
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Query, Depends, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
@@ -28,16 +29,69 @@ db = firestore.client()
 
 app = FastAPI(title="Sebenza API", version="1.0.0")
 
+# --- CORS (Batch 1.2) ---
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "ALLOWED_ORIGINS",
+        "https://sebenza-app.onrender.com",
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Lock to your frontend domain in production
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PATCH"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 COMMISSION_RATE = 0.10
 ADMIN_NOTIFY_EMAIL = "salaryplantec@gmail.com"
+
+# --- Auth (Batch 1.1) ---
+# Requires Firebase Admin SDK auth module; imported lazily-safe here.
+from firebase_admin import auth as firebase_auth
+
+security = HTTPBearer(auto_error=False)
+
+
+async def require_admin(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> dict:
+    if credentials is None or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing authentication token",
+        )
+    try:
+        decoded = firebase_auth.verify_id_token(credentials.credentials)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+        )
+    if not decoded.get("admin", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin privileges required",
+        )
+    return decoded
+
+
+async def require_admin_optional(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> Optional[dict]:
+    if credentials is None or not credentials.credentials:
+        return None
+    try:
+        decoded = firebase_auth.verify_id_token(credentials.credentials)
+    except Exception:
+        return None
+    if not decoded.get("admin", False):
+        return None
+    return decoded
 
 
 # --- Pydantic Models ---
@@ -194,9 +248,18 @@ def list_providers(
     lat: Optional[float] = None,
     lng: Optional[float] = None,
     radiusKm: Optional[float] = Query(default=None, gt=0),
-    includeUnverified: bool = True,
+    includeUnverified: bool = False,
+    _admin: Optional[dict] = Depends(require_admin_optional),
 ):
-    docs = db.collection("providers").stream()
+    if includeUnverified and not _admin:
+        raise HTTPException(status_code=403, detail="Admin required for includeUnverified")
+
+    query = db.collection("providers")
+    if not includeUnverified:
+        query = query.where("verified", "==", True)
+    query = query.limit(200)
+    docs = query.stream()
+
     results = []
 
     for doc in docs:
@@ -243,7 +306,12 @@ def list_providers(
 
 
 @app.patch("/api/providers/{provider_id}/verify")
-def verify_provider(provider_id: str, verified: bool = True, isBoosted: Optional[bool] = None):
+def verify_provider(
+    provider_id: str,
+    verified: bool = True,
+    isBoosted: Optional[bool] = None,
+    _admin: dict = Depends(require_admin),
+):
     doc_ref = db.collection("providers").document(provider_id)
     snap = doc_ref.get()
     if not snap.exists:
@@ -290,7 +358,10 @@ def create_quote(payload: QuoteRequest):
 
 # --- Mindtech Ad Dashboard Endpoints ---
 @app.post("/api/ads", status_code=201)
-def create_ad(payload: AdPlacementCreate):
+def create_ad(
+    payload: AdPlacementCreate,
+    _admin: dict = Depends(require_admin),
+):
     ad_ref = db.collection("ads").document()
     ad_record = {
         "id": ad_ref.id,
