@@ -6,17 +6,20 @@ from email.message import EmailMessage
 from typing import List, Optional
 
 import firebase_admin
-from firebase_admin import credentials, firestore
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Query, Depends, status
+from firebase_admin import credentials, firestore, auth as firebase_auth
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Query, Depends, status, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from dotenv import load_dotenv
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from fastidempotent import idempotent, MemoryBackend
 
 load_dotenv()
 
 # --- Firebase Initialization ---
-# On Render, set FIREBASE_SERVICE_ACCOUNT_PATH or FIREBASE_SERVICE_ACCOUNT_JSON
 if not firebase_admin._apps:
     cred_path = os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH", "serviceAccountKey.json")
     if os.path.exists(cred_path):
@@ -28,6 +31,14 @@ if not firebase_admin._apps:
 db = firestore.client()
 
 app = FastAPI(title="Sebenza API", version="1.0.0")
+
+# --- Rate Limiting (Batch 3.2) ---
+limiter = Limiter(key_func=get_remote_address, default_limits=["200/hour"])
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+# --- Idempotency (Batch 3.3) ---
+idempotency_backend = MemoryBackend(ttl=3600)
 
 # --- CORS (Batch 1.2) ---
 ALLOWED_ORIGINS = [
@@ -44,16 +55,13 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
 )
 
 COMMISSION_RATE = 0.10
 ADMIN_NOTIFY_EMAIL = "salaryplantec@gmail.com"
 
 # --- Auth (Batch 1.1) ---
-# Requires Firebase Admin SDK auth module; imported lazily-safe here.
-from firebase_admin import auth as firebase_auth
-
 security = HTTPBearer(auto_error=False)
 
 
@@ -94,51 +102,76 @@ async def require_admin_optional(
     return decoded
 
 
-# --- Pydantic Models ---
+# --- Helpers ---
+def _validate_https_url(v: Optional[str]) -> Optional[str]:
+    if not v:
+        return v
+    if not v.startswith(("https://", "http://")):
+        raise ValueError("URL must start with https:// or http://")
+    return v
+
+
+# --- Pydantic Models (Batch 3.1) ---
 class ProviderRegistration(BaseModel):
-    fullName: str = Field(..., min_length=2)
-    businessName: Optional[str] = ""
-    phone: str = Field(..., min_length=7)
-    whatsapp: Optional[str] = ""
-    socialUrl: Optional[str] = ""
-    group: str = "Home & Trade"
-    categories: List[str] = Field(..., min_length=1)
-    suburb: str = Field(..., min_length=2)
-    city: str = "Johannesburg"
-    lat: float
-    lng: float
-    startingPriceZar: float = 0
-    bio: Optional[str] = ""
+    fullName: str = Field(..., min_length=2, max_length=100)
+    businessName: Optional[str] = Field("", max_length=120)
+    phone: str = Field(..., min_length=7, max_length=20, pattern=r"^[0-9+\-\s()]+$")
+    whatsapp: Optional[str] = Field("", max_length=20, pattern=r"^[0-9+\-\s()]*$")
+    socialUrl: Optional[str] = Field("", max_length=300)
+    group: str = Field("Home & Trade", max_length=50)
+    categories: List[str] = Field(..., min_length=1, max_length=20)
+    suburb: str = Field(..., min_length=2, max_length=100)
+    city: str = Field("Johannesburg", max_length=100)
+    lat: float = Field(..., ge=-90, le=90)
+    lng: float = Field(..., ge=-180, le=180)
+    startingPriceZar: float = Field(0, ge=0, le=1_000_000)
+    bio: Optional[str] = Field("", max_length=1000)
     onCallNow: bool = False
+
+    @field_validator("socialUrl")
+    @classmethod
+    def validate_social_url(cls, v):
+        return _validate_https_url(v)
 
 
 class QuoteRequest(BaseModel):
-    providerId: str
-    categoryId: Optional[str] = None
-    customerName: str
-    customerPhone: str
-    jobDescription: Optional[str] = ""
-    customerLat: Optional[float] = None
-    customerLng: Optional[float] = None
-    estimatedAmountZar: float = 0
+    providerId: str = Field(..., min_length=1, max_length=128)
+    categoryId: Optional[str] = Field(None, max_length=100)
+    customerName: str = Field(..., min_length=2, max_length=100)
+    customerPhone: str = Field(..., min_length=7, max_length=20, pattern=r"^[0-9+\-\s()]+$")
+    jobDescription: Optional[str] = Field("", max_length=1000)
+    customerLat: Optional[float] = Field(None, ge=-90, le=90)
+    customerLng: Optional[float] = Field(None, ge=-180, le=180)
+    estimatedAmountZar: float = Field(0, ge=0, le=1_000_000)
 
 
 class AdPlacementCreate(BaseModel):
-    advertiserName: str
-    title: str
-    offerText: str
-    ctaText: str = "Claim Offer"
-    ctaUrl: Optional[str] = ""
-    whatsapp: Optional[str] = ""
-    targetCategories: List[str] = []
-    suburb: str = "All"
-    lat: Optional[float] = None
-    lng: Optional[float] = None
-    radiusKm: float = 25.0
-    placementType: str = "native_card"  # banner | native_card | boosted_pin
+    advertiserName: str = Field(..., min_length=2, max_length=120)
+    title: str = Field(..., min_length=2, max_length=150)
+    offerText: str = Field(..., min_length=2, max_length=500)
+    logoUrl: Optional[str] = Field("", max_length=500)
+    ctaText: str = Field("Claim Offer", max_length=50)
+    ctaUrl: Optional[str] = Field("", max_length=500)
+    whatsapp: Optional[str] = Field("", max_length=20, pattern=r"^[0-9+\-\s()]*$")
+    targetCategories: List[str] = Field(default_factory=list, max_length=20)
+    suburb: str = Field("All", max_length=100)
+    lat: Optional[float] = Field(None, ge=-90, le=90)
+    lng: Optional[float] = Field(None, ge=-180, le=180)
+    radiusKm: float = Field(25.0, gt=0, le=500)
+    placementType: str = Field("native_card", pattern=r"^(banner|native_card|boosted_pin)$")
+
+    @field_validator("logoUrl")
+    @classmethod
+    def validate_logo_url(cls, v):
+        return _validate_https_url(v)
+
+    @field_validator("ctaUrl")
+    @classmethod
+    def validate_cta_url(cls, v):
+        return _validate_https_url(v)
 
 
-# --- Helpers ---
+# --- Helpers (unchanged) ---
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r = 6371.0
     p1, p2 = math.radians(lat1), math.radians(lat2)
@@ -149,11 +182,10 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 
 def send_registration_email(provider_id: str, data: dict):
-    """Sends new provider registration details to salaryplantec@gmail.com via SMTP."""
     smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
     smtp_port = int(os.getenv("SMTP_PORT", "587"))
-    smtp_user = os.getenv("SMTP_USER")  # e.g. mindtech.industriesai@gmail.com
-    smtp_pass = os.getenv("SMTP_PASS")  # Gmail App Password
+    smtp_user = os.getenv("SMTP_USER")
+    smtp_pass = os.getenv("SMTP_PASS")
 
     if not smtp_user or not smtp_pass:
         print(f"[EMAIL SKIPPED - Configure SMTP_USER/SMTP_PASS] New provider {provider_id}: {data['fullName']}")
@@ -206,7 +238,9 @@ def health():
 
 
 @app.post("/api/providers/register", status_code=201)
-def register_provider(payload: ProviderRegistration, background_tasks: BackgroundTasks):
+@limiter.limit("5/minute")
+@idempotent(backend=idempotency_backend)
+def register_provider(request: Request, payload: ProviderRegistration, background_tasks: BackgroundTasks):
     doc_ref = db.collection("providers").document()
     now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -241,7 +275,9 @@ def register_provider(payload: ProviderRegistration, background_tasks: Backgroun
 
 
 @app.get("/api/providers")
+@limiter.limit("60/minute")
 def list_providers(
+    request: Request,
     category: Optional[str] = None,
     group: Optional[str] = None,
     q: Optional[str] = None,
@@ -295,7 +331,6 @@ def list_providers(
 
         results.append(p)
 
-    # Sort boosted providers first, then nearest distance
     results.sort(
         key=lambda item: (
             0 if item.get("isBoosted") else 1,
@@ -325,7 +360,9 @@ def verify_provider(
 
 
 @app.post("/api/quotes", status_code=201)
-def create_quote(payload: QuoteRequest):
+@limiter.limit("10/minute")
+@idempotent(backend=idempotency_backend)
+def create_quote(request: Request, payload: QuoteRequest):
     prov_snap = db.collection("providers").document(payload.providerId).get()
     if not prov_snap.exists:
         raise HTTPException(status_code=404, detail="Provider not found")
@@ -356,9 +393,11 @@ def create_quote(payload: QuoteRequest):
     return {"ok": True, "quote": quote_record}
 
 
-# --- Mindtech Ad Dashboard Endpoints ---
 @app.post("/api/ads", status_code=201)
+@limiter.limit("5/minute")
+@idempotent(backend=idempotency_backend)
 def create_ad(
+    request: Request,
     payload: AdPlacementCreate,
     _admin: dict = Depends(require_admin),
 ):
@@ -377,7 +416,8 @@ def create_ad(
 
 
 @app.get("/api/ads")
-def get_ads(category: Optional[str] = None, lat: Optional[float] = None, lng: Optional[float] = None):
+@limiter.limit("60/minute")
+def get_ads(request: Request, category: Optional[str] = None, lat: Optional[float] = None, lng: Optional[float] = None):
     docs = db.collection("ads").where("status", "==", "active").stream()
     ads = []
     for doc in docs:
