@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
-from fastidempotent import idempotent, MemoryBackend
+from fastapi_idempotency_key import IdempotencyMiddleware, MemoryBackend
 
 load_dotenv()
 
@@ -38,7 +38,7 @@ app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # --- Idempotency (Batch 3.3) ---
-idempotency_backend = MemoryBackend(ttl=3600)
+idempotency_backend = MemoryBackend()
 
 # --- CORS (Batch 1.2) ---
 ALLOWED_ORIGINS = [
@@ -56,6 +56,14 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH"],
     allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+)
+
+app.add_middleware(
+    IdempotencyMiddleware,
+    backend=idempotency_backend,
+    header_name="Idempotency-Key",
+    default_ttl=86400,
+    enforce_methods=("POST", "PATCH"),
 )
 
 COMMISSION_RATE = 0.10
@@ -239,7 +247,6 @@ def health():
 
 @app.post("/api/providers/register", status_code=201)
 @limiter.limit("5/minute")
-@idempotent(backend=idempotency_backend)
 def register_provider(request: Request, payload: ProviderRegistration, background_tasks: BackgroundTasks):
     doc_ref = db.collection("providers").document()
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -361,7 +368,6 @@ def verify_provider(
 
 @app.post("/api/quotes", status_code=201)
 @limiter.limit("10/minute")
-@idempotent(backend=idempotency_backend)
 def create_quote(request: Request, payload: QuoteRequest):
     prov_snap = db.collection("providers").document(payload.providerId).get()
     if not prov_snap.exists:
@@ -395,7 +401,6 @@ def create_quote(request: Request, payload: QuoteRequest):
 
 @app.post("/api/ads", status_code=201)
 @limiter.limit("5/minute")
-@idempotent(backend=idempotency_backend)
 def create_ad(
     request: Request,
     payload: AdPlacementCreate,
