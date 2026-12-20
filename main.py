@@ -32,15 +32,15 @@ db = firestore.client()
 
 app = FastAPI(title="Sebenza API", version="1.0.0")
 
-# --- Rate Limiting (Batch 3.2) ---
+# --- Rate Limiting ---
 limiter = Limiter(key_func=get_remote_address, default_limits=["200/hour"])
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# --- Idempotency (Batch 3.3) ---
+# --- Idempotency ---
 idempotency_backend = MemoryBackend()
 
-# --- CORS (Batch 1.2) ---
+# --- CORS ---
 ALLOWED_ORIGINS = [
     origin.strip()
     for origin in os.getenv(
@@ -67,9 +67,16 @@ app.add_middleware(
 )
 
 COMMISSION_RATE = 0.10
-ADMIN_NOTIFY_EMAIL = "salaryplantec@gmail.com"
 
-# --- Auth (Batch 1.1) ---
+# --- Admin notification recipients (both) ---
+ADMIN_NOTIFY_EMAILS = [
+    "salaryplantec@gmail.com",
+    "mindtech.industriesai@gmail.com",
+]
+# Kept for response payload compatibility
+ADMIN_NOTIFY_EMAIL = ADMIN_NOTIFY_EMAILS[0]
+
+# --- Auth ---
 security = HTTPBearer(auto_error=False)
 
 
@@ -119,7 +126,7 @@ def _validate_https_url(v: Optional[str]) -> Optional[str]:
     return v
 
 
-# --- Pydantic Models (Batch 3.1) ---
+# --- Pydantic Models ---
 class ProviderRegistration(BaseModel):
     fullName: str = Field(..., min_length=2, max_length=100)
     businessName: Optional[str] = Field("", max_length=120)
@@ -179,7 +186,7 @@ class AdPlacementCreate(BaseModel):
         return _validate_https_url(v)
 
 
-# --- Helpers (unchanged) ---
+# --- Helpers ---
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r = 6371.0
     p1, p2 = math.radians(lat1), math.radians(lat2)
@@ -203,7 +210,7 @@ def send_registration_email(provider_id: str, data: dict):
     msg = EmailMessage()
     msg["Subject"] = f"New Sebenza Provider Registration: {data.get('businessName') or data['fullName']} ({data['suburb']})"
     msg["From"] = smtp_user
-    msg["To"] = ADMIN_NOTIFY_EMAIL
+    msg["To"] = ", ".join(ADMIN_NOTIFY_EMAILS)
 
     body = f"""New Skill Provider Registration on Sebenza
 
@@ -236,7 +243,7 @@ Status: Pending ID Verification (verified = False)
             server.login(smtp_user, smtp_pass)
             server.send_message(msg)
     except Exception as exc:
-        print(f"[EMAIL ERROR] Failed to notify {ADMIN_NOTIFY_EMAIL}: {exc}")
+        print(f"[EMAIL ERROR] Failed to notify {ADMIN_NOTIFY_EMAILS}: {exc}")
 
 
 # --- Routes ---
@@ -278,7 +285,7 @@ def register_provider(request: Request, payload: ProviderRegistration, backgroun
 
     doc_ref.set(record)
     background_tasks.add_task(send_registration_email, doc_ref.id, record)
-    return {"ok": True, "provider": record, "notifiedEmail": ADMIN_NOTIFY_EMAIL}
+    return {"ok": True, "provider": record, "notifiedEmail": ", ".join(ADMIN_NOTIFY_EMAILS)}
 
 
 @app.get("/api/providers")
