@@ -6,11 +6,21 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function hasRole(role) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == role;
+    }
+
     // ============================================================
     // CORE IDENTITY
     // ============================================================
     match /users/{userId} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
+      allow read, write: if isOwner(userId);
     }
 
     // ============================================================
@@ -18,11 +28,14 @@ service cloud.firestore {
     // ============================================================
     match /collectors/{collectorId} {
       allow read: if isSignedIn();
-      allow write: if isSignedIn();
+      allow create, update: if isSignedIn()
+        && (request.auth.uid == collectorId || request.resource.data.userId == request.auth.uid);
+      allow delete: if false;
     }
     match /entries/{entryId} {
       allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update: if isSignedIn() && resource.data.userId == request.auth.uid;
       allow delete: if false;
     }
     match /quantum_audits/{auditId} {
@@ -46,24 +59,24 @@ service cloud.firestore {
     // 2. SALARYPLAN — FINANCIAL INTELLIGENCE
     // ============================================================
     match /salary_users/{userId} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
+      allow read, write: if isOwner(userId);
     }
     match /salary_plans/{planId} {
-      allow read, write: if isSignedIn() && request.auth.uid == resource.data.userId;
-      allow create: if isSignedIn();
+      allow read, update, delete: if isSignedIn() && request.auth.uid == resource.data.userId;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
     }
     match /salary_audits/{auditId} {
-      allow read: if isSignedIn();
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
       allow write: if false;
     }
     match /debts/{userId} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
+      allow read, write: if isOwner(userId);
     }
     match /borrows/{userId} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
+      allow read, write: if isOwner(userId);
     }
     match /lends/{userId} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
+      allow read, write: if isOwner(userId);
     }
 
     // ============================================================
@@ -71,10 +84,11 @@ service cloud.firestore {
     // ============================================================
     match /luvuno_sessions/{sessionId} {
       allow read, update: if isSignedIn() && request.auth.uid == resource.data.userId;
-      allow create: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow delete: if false;
     }
     match /luvuno_audits/{auditId} {
-      allow read: if isSignedIn();
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
       allow write: if false;
     }
 
@@ -83,54 +97,62 @@ service cloud.firestore {
     // ============================================================
     match /classes/{classId} {
       allow read: if isSignedIn();
-      allow write: if isSignedIn() && request.auth.uid == resource.data.teacherUid;
-      allow create: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.teacherUid == request.auth.uid;
+      allow update, delete: if isSignedIn() && resource.data.teacherUid == request.auth.uid;
+
       match /students/{studentId} {
         allow read: if isSignedIn();
-        allow write: if isSignedIn();
+        allow create, update: if isSignedIn()
+          && (request.auth.uid == studentId || hasRole('teacher'));
+        allow delete: if hasRole('teacher');
       }
     }
     match /teacher_videos/{videoId} {
       allow read: if isSignedIn();
-      allow write: if isSignedIn() && request.auth.uid == resource.data.teacherUid;
-      allow create: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.teacherUid == request.auth.uid;
+      allow update, delete: if isSignedIn() && resource.data.teacherUid == request.auth.uid;
     }
     match /teacher_work/{workId} {
       allow read: if isSignedIn();
-      allow write: if isSignedIn() && request.auth.uid == resource.data.teacherUid;
-      allow create: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.teacherUid == request.auth.uid;
+      allow update, delete: if isSignedIn() && resource.data.teacherUid == request.auth.uid;
     }
     match /teacher_documents/{docId} {
       allow read: if isSignedIn();
-      allow write: if isSignedIn() && request.auth.uid == resource.data.teacherUid;
-      allow create: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.teacherUid == request.auth.uid;
+      allow update, delete: if isSignedIn() && resource.data.teacherUid == request.auth.uid;
     }
     match /teacher_student_links/{linkId} {
-      allow read: if isSignedIn();
-      allow write: if isSignedIn();
+      allow read: if isSignedIn()
+        && (resource.data.teacherUid == request.auth.uid
+            || resource.data.studentUid == request.auth.uid
+            || hasRole('teacher'));
+      allow create: if isSignedIn()
+        && (request.resource.data.teacherUid == request.auth.uid || hasRole('teacher'));
+      allow update, delete: if isSignedIn()
+        && (resource.data.teacherUid == request.auth.uid || hasRole('teacher'));
     }
     match /student_videos/{videoId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn();
+      allow read: if isSignedIn()
+        && (resource.data.studentUid == request.auth.uid || hasRole('teacher'));
+      allow create: if isSignedIn()
+        && request.resource.data.studentUid == request.auth.uid;
       allow update: if isSignedIn()
-        && (request.auth.uid == resource.data.studentUid
-            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'teacher');
+        && (request.auth.uid == resource.data.studentUid || hasRole('teacher'));
+      allow delete: if hasRole('teacher');
     }
 
     // ============================================================
     // 5. PELO v2.3.2 — WASTE ENGINE, INDUSTRIAL, DRIVER & VERIFY
     // ============================================================
     match /certificates/{certHash} {
-      allow read: if false;
-      allow write: if false;
+      allow read, write: if false;
     }
     match /containers/{containerId} {
-      allow read: if false;
-      allow write: if false;
+      allow read, write: if false;
     }
     match /generators/{generatorId} {
-      allow read: if false;
-      allow write: if false;
+      allow read, write: if false;
     }
     match /idempotency_keys/{keyId} {
       allow read, write: if false;
@@ -141,24 +163,30 @@ service cloud.firestore {
     }
     match /pelo_master_ledger/{docId} {
       allow read: if isSignedIn();
-      allow create, update: if isSignedIn() && request.resource.data.popiaConsent == true;
+      allow create: if isSignedIn() && request.resource.data.popiaConsent == true;
+      allow update: if isSignedIn()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.popiaConsent == true;
       allow delete: if false;
     }
     match /drivers/{driverId} {
       allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
+      allow create, update: if isSignedIn()
+        && (request.auth.uid == driverId || request.resource.data.userId == request.auth.uid);
       allow delete: if false;
     }
     match /suppliers/{supplierId} {
       allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
+      allow create, update: if isSignedIn()
+        && (request.auth.uid == supplierId || request.resource.data.ownerUid == request.auth.uid);
       allow delete: if false;
     }
     match /driver_proofs/{proofId} {
       allow read: if isSignedIn();
       allow create: if isSignedIn()
         && request.resource.data.driverId is string
-        && request.resource.data.downloadURL is string;
+        && request.resource.data.downloadURL is string
+        && request.resource.data.uploadedBy == request.auth.uid;
       allow update, delete: if false;
     }
 
@@ -166,39 +194,47 @@ service cloud.firestore {
     // 6. TENSORA / MOLECULEMIND — DRUG DISCOVERY
     // ============================================================
     match /moleculemind/{docId} {
-      allow read: if isSignedIn();
-      allow write: if isSignedIn();
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
     }
     match /quantum_predictions/{docId} {
-      allow read: if isSignedIn();
-      allow write: if isSignedIn();
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
     }
 
     // ============================================================
     // 7. BLACKSKY QPAY + QMAPS
     // ============================================================
     match /transactions/{txnId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn();
+      allow read: if isSignedIn()
+        && (resource.data.userId == request.auth.uid
+            || resource.data.senderUid == request.auth.uid
+            || resource.data.recipientUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && (request.resource.data.userId == request.auth.uid
+            || request.resource.data.senderUid == request.auth.uid);
       allow update, delete: if false;
     }
     match /qmaps_locations/{docId} {
       allow read: if isSignedIn();
-      allow write: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
     }
 
     // ============================================================
     // 8. SEBENZA — CLIENT ACCESS DENIED
     // All reads and writes go through the FastAPI backend
     // (Firebase Admin SDK bypasses these rules by design).
-    // Denying client access closes the direct-SDK bypass that
-    // would otherwise expose pending providers, private contact
-    // details, and exact coordinates.
     // ============================================================
     match /providers/{providerId} {
       allow read, write: if false;
     }
     match /ads/{adId} {
+      allow read, write: if false;
+    }
+    match /ad_submissions/{subId} {
       allow read, write: if false;
     }
     match /quotes/{quoteId} {
