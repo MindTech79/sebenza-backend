@@ -19,18 +19,19 @@ from fastapi_idempotency_key import IdempotencyMiddleware, MemoryBackend
 
 load_dotenv()
 
-# --- Firebase Initialization ---
+# --- Firebase Initialization (mindflow-ai-education) ---
 if not firebase_admin._apps:
     cred_path = os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH", "serviceAccountKey.json")
+    project_id = os.getenv("FIREBASE_PROJECT_ID", "mindflow-ai-education")
     if os.path.exists(cred_path):
         cred = credentials.Certificate(cred_path)
-        firebase_admin.initialize_app(cred)
+        firebase_admin.initialize_app(cred, {"projectId": project_id})
     else:
-        firebase_admin.initialize_app()
+        firebase_admin.initialize_app(options={"projectId": project_id})
 
 db = firestore.client()
 
-app = FastAPI(title="Sebenza API", version="1.0.0")
+app = FastAPI(title="Sebenza API", version="1.1.0")
 
 # --- Rate Limiting ---
 limiter = Limiter(key_func=get_remote_address, default_limits=["200/hour"])
@@ -45,7 +46,7 @@ ALLOWED_ORIGINS = [
     origin.strip()
     for origin in os.getenv(
         "ALLOWED_ORIGINS",
-        "https://sebenza-app.onrender.com",
+        "https://sebenza-app.onrender.com,https://mindflow-ai-education.web.app,https://mindflow-ai-education.firebaseapp.com",
     ).split(",")
     if origin.strip()
 ]
@@ -68,12 +69,11 @@ app.add_middleware(
 
 COMMISSION_RATE = 0.10
 
-# --- Admin notification recipients (both) ---
+# --- Admin notification recipients ---
 ADMIN_NOTIFY_EMAILS = [
     "salaryplantec@gmail.com",
     "mindtech.industriesai@gmail.com",
 ]
-# Kept for response payload compatibility
 ADMIN_NOTIFY_EMAIL = ADMIN_NOTIFY_EMAILS[0]
 
 # --- Auth ---
@@ -121,9 +121,16 @@ async def require_admin_optional(
 def _validate_https_url(v: Optional[str]) -> Optional[str]:
     if not v:
         return v
+    v = v.strip()
+    if not v:
+        return ""
     if not v.startswith(("https://", "http://")):
         raise ValueError("URL must start with https:// or http://")
     return v
+
+
+def _is_honeypot_filled(website: Optional[str]) -> bool:
+    return bool(website and website.strip())
 
 
 # --- Pydantic Models ---
@@ -142,6 +149,9 @@ class ProviderRegistration(BaseModel):
     startingPriceZar: float = Field(0, ge=0, le=1_000_000)
     bio: Optional[str] = Field("", max_length=1000)
     onCallNow: bool = False
+    popiaConsent: bool = Field(True)
+    sourceTag: Optional[str] = Field("direct", max_length=40)
+    website: Optional[str] = Field("", max_length=200)
 
     @field_validator("socialUrl")
     @classmethod
@@ -158,6 +168,7 @@ class QuoteRequest(BaseModel):
     customerLat: Optional[float] = Field(None, ge=-90, le=90)
     customerLng: Optional[float] = Field(None, ge=-180, le=180)
     estimatedAmountZar: float = Field(0, ge=0, le=1_000_000)
+    website: Optional[str] = Field("", max_length=200)
 
 
 class AdPlacementCreate(BaseModel):
@@ -174,6 +185,8 @@ class AdPlacementCreate(BaseModel):
     lng: Optional[float] = Field(None, ge=-180, le=180)
     radiusKm: float = Field(25.0, gt=0, le=500)
     placementType: str = Field("native_card", pattern=r"^(banner|native_card|boosted_pin)$")
+    popiaConsent: bool = Field(True)
+    website: Optional[str] = Field("", max_length=200)
 
     @field_validator("logoUrl")
     @classmethod
@@ -186,6 +199,10 @@ class AdPlacementCreate(BaseModel):
         return _validate_https_url(v)
 
 
+class AdSubmissionCreate(AdPlacementCreate):
+    pass
+
+
 # --- Helpers ---
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r = 6371.0
@@ -196,22 +213,34 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-def send_registration_email(provider_id: str, data: dict):
+def send_email_notification(subject: str, body: str):
     smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
     smtp_port = int(os.getenv("SMTP_PORT", "587"))
     smtp_user = os.getenv("SMTP_USER")
     smtp_pass = os.getenv("SMTP_PASS")
 
     if not smtp_user or not smtp_pass:
-        print(f"[EMAIL SKIPPED - Configure SMTP_USER/SMTP_PASS] New provider {provider_id}: {data['fullName']}")
+        print(f"[EMAIL SKIPPED] {subject}")
         return
 
-    maps_link = f"https://www.openstreetmap.org/?mlat={data['lat']}&mlon={data['lng']}#map=16/{data['lat']}/{data['lng']}"
     msg = EmailMessage()
-    msg["Subject"] = f"New Sebenza Provider Registration: {data.get('businessName') or data['fullName']} ({data['suburb']})"
+    msg["Subject"] = subject
     msg["From"] = smtp_user
     msg["To"] = ", ".join(ADMIN_NOTIFY_EMAILS)
+    msg.set_content(body)
 
+    try:
+        with smtplib.SMTP(smtp_host, smtp_port) as server:
+            server.starttls()
+            server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+    except Exception as exc:
+        print(f"[EMAIL ERROR] Failed to notify {ADMIN_NOTIFY_EMAILS}: {exc}")
+
+
+def send_registration_email(provider_id: str, data: dict):
+    maps_link = f"https://www.openstreetmap.org/?mlat={data['lat']}&mlon={data['lng']}#map=16/{data['lat']}/{data['lng']}"
+    subject = f"New Sebenza Provider Registration: {data.get('businessName') or data['fullName']} ({data['suburb']})"
     body = f"""New Skill Provider Registration on Sebenza
 
 Provider ID: {provider_id}
@@ -220,6 +249,8 @@ Business Name: {data.get('businessName') or 'N/A'}
 Phone: {data['phone']}
 WhatsApp: {data.get('whatsapp') or data['phone']}
 Social / Facebook Link: {data.get('socialUrl') or 'Not provided'}
+Source Tag: {data.get('sourceTag') or 'direct'}
+POPIA Consent: {data.get('popiaConsent', False)}
 
 Group: {data['group']}
 Skills / Categories: {', '.join(data['categories'])}
@@ -235,26 +266,47 @@ Bio / Notes:
 
 Status: Pending ID Verification (verified = False)
 """
-    msg.set_content(body)
+    send_email_notification(subject, body)
 
-    try:
-        with smtplib.SMTP(smtp_host, smtp_port) as server:
-            server.starttls()
-            server.login(smtp_user, smtp_pass)
-            server.send_message(msg)
-    except Exception as exc:
-        print(f"[EMAIL ERROR] Failed to notify {ADMIN_NOTIFY_EMAILS}: {exc}")
+
+def send_ad_submission_email(sub_id: str, data: dict):
+    subject = f"New Sebenza Advert Submission (Pending Review): {data['title']} — {data['advertiserName']}"
+    body = f"""New Advert Submission on Sebenza (Pending Admin Approval)
+
+Submission ID: {sub_id}
+Advertiser: {data['advertiserName']}
+Headline: {data['title']}
+Offer: {data['offerText']}
+WhatsApp: {data.get('whatsapp') or 'N/A'}
+CTA URL: {data.get('ctaUrl') or 'N/A'}
+Logo URL: {data.get('logoUrl') or 'N/A'}
+Area: {data.get('suburb')} (radius {data.get('radiusKm')} km)
+Placement: {data.get('placementType')}
+POPIA Consent: {data.get('popiaConsent', False)}
+Status: pending_review
+"""
+    send_email_notification(subject, body)
 
 
 # --- Routes ---
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "sebenza-firestore-api", "commissionRate": COMMISSION_RATE}
+    return {
+        "ok": True,
+        "service": "sebenza-firestore-api",
+        "projectId": os.getenv("FIREBASE_PROJECT_ID", "mindflow-ai-education"),
+        "commissionRate": COMMISSION_RATE,
+    }
 
 
 @app.post("/api/providers/register", status_code=201)
 @limiter.limit("5/minute")
 def register_provider(request: Request, payload: ProviderRegistration, background_tasks: BackgroundTasks):
+    if _is_honeypot_filled(payload.website):
+        return {"ok": True, "provider": {"id": "ignored", "status": "queued"}}
+    if not payload.popiaConsent:
+        raise HTTPException(status_code=422, detail="POPIA consent is required")
+
     doc_ref = db.collection("providers").document()
     now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -275,6 +327,8 @@ def register_provider(request: Request, payload: ProviderRegistration, backgroun
         "priceLabel": f"From R{int(payload.startingPriceZar)}" if payload.startingPriceZar > 0 else "Quote on request",
         "bio": (payload.bio or "").strip(),
         "onCallNow": payload.onCallNow,
+        "popiaConsent": True,
+        "sourceTag": (payload.sourceTag or "direct").strip()[:40],
         "verified": False,
         "isBoosted": False,
         "rating": 5.0,
@@ -311,18 +365,14 @@ def list_providers(
     docs = query.stream()
 
     results = []
-
     for doc in docs:
         p = doc.to_dict()
         if not includeUnverified and not p.get("verified", False):
             continue
-
         if category and category.lower() not in [c.lower() for c in p.get("categories", [])]:
             continue
-
         if group and p.get("group", "").lower() != group.lower():
             continue
-
         if q:
             term = q.lower().strip()
             haystack = " ".join([
@@ -334,7 +384,6 @@ def list_providers(
             ]).lower()
             if term not in haystack:
                 continue
-
         if lat is not None and lng is not None and p.get("lat") is not None and p.get("lng") is not None:
             dist = round(haversine_km(lat, lng, float(p["lat"]), float(p["lng"])), 1)
             if radiusKm is not None and dist > radiusKm:
@@ -342,7 +391,6 @@ def list_providers(
             p["distanceKm"] = dist
         else:
             p["distanceKm"] = None
-
         results.append(p)
 
     results.sort(
@@ -376,6 +424,9 @@ def verify_provider(
 @app.post("/api/quotes", status_code=201)
 @limiter.limit("10/minute")
 def create_quote(request: Request, payload: QuoteRequest):
+    if _is_honeypot_filled(payload.website):
+        return {"ok": True, "quote": {"id": "ignored", "estimatedAmountZar": 0, "commissionZar": 0}}
+
     prov_snap = db.collection("providers").document(payload.providerId).get()
     if not prov_snap.exists:
         raise HTTPException(status_code=404, detail="Provider not found")
@@ -406,6 +457,63 @@ def create_quote(request: Request, payload: QuoteRequest):
     return {"ok": True, "quote": quote_record}
 
 
+@app.post("/api/ads/submissions", status_code=201)
+@limiter.limit("5/minute")
+def submit_ad(request: Request, payload: AdSubmissionCreate, background_tasks: BackgroundTasks):
+    if _is_honeypot_filled(payload.website):
+        return {"ok": True, "submission": {"id": "ignored", "status": "pending_review"}}
+    if not payload.popiaConsent:
+        raise HTTPException(status_code=422, detail="POPIA consent is required")
+
+    sub_ref = db.collection("ad_submissions").document()
+    data = payload.model_dump(exclude={"website"})
+    data.update({
+        "id": sub_ref.id,
+        "targetCategories": [c.strip().lower() for c in payload.targetCategories],
+        "popiaConsent": True,
+        "status": "pending_review",
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    })
+    sub_ref.set(data)
+    background_tasks.add_task(send_ad_submission_email, sub_ref.id, data)
+    return {"ok": True, "submission": data}
+
+
+@app.patch("/api/ads/submissions/{submission_id}/approve", status_code=201)
+def approve_ad_submission(submission_id: str, _admin: dict = Depends(require_admin)):
+    sub_ref = db.collection("ad_submissions").document(submission_id)
+    snap = sub_ref.get()
+    if not snap.exists:
+        raise HTTPException(status_code=404, detail="Submission not found")
+
+    sub = snap.to_dict()
+    ad_ref = db.collection("ads").document()
+    ad_record = {
+        "id": ad_ref.id,
+        "submissionId": submission_id,
+        "advertiserName": sub.get("advertiserName", ""),
+        "title": sub.get("title", ""),
+        "offerText": sub.get("offerText", ""),
+        "logoUrl": sub.get("logoUrl", ""),
+        "ctaText": sub.get("ctaText", "WhatsApp"),
+        "ctaUrl": sub.get("ctaUrl", ""),
+        "whatsapp": sub.get("whatsapp", ""),
+        "targetCategories": sub.get("targetCategories", []),
+        "suburb": sub.get("suburb", "All"),
+        "lat": sub.get("lat"),
+        "lng": sub.get("lng"),
+        "radiusKm": sub.get("radiusKm", 25.0),
+        "placementType": sub.get("placementType", "banner"),
+        "status": "active",
+        "impressions": 0,
+        "clicks": 0,
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+    }
+    ad_ref.set(ad_record)
+    sub_ref.update({"status": "approved", "approvedAdId": ad_ref.id})
+    return {"ok": True, "ad": ad_record}
+
+
 @app.post("/api/ads", status_code=201)
 @limiter.limit("5/minute")
 def create_ad(
@@ -414,9 +522,10 @@ def create_ad(
     _admin: dict = Depends(require_admin),
 ):
     ad_ref = db.collection("ads").document()
+    data = payload.model_dump(exclude={"website"})
     ad_record = {
         "id": ad_ref.id,
-        **payload.model_dump(),
+        **data,
         "targetCategories": [c.strip().lower() for c in payload.targetCategories],
         "status": "active",
         "impressions": 0,
